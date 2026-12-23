@@ -186,6 +186,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private(set) var failedInputs = 0
     private var transition = UUID()
     private var microphone: RTCAudioTrack?
+    // Claude relay mode (interface swap): transport only, execution unchanged.
+    private var relay: ClaudeRelayClient?
+    private var relaySpeech: RelaySpeech?
+    private var relayMode: Bool { relay != nil }
     private var contactTimeout: Task<Void,Never>?
     private var scrollInFlight = false
     private var feedback = NavigationFeedback()
@@ -242,6 +246,14 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             else { try Self.activateAudio() }
         } catch { audioFailed(); return }
         microphone?.isEnabled = true
+        if relayMode {
+            diagnostics.sharing(true)
+            acceptingNotesSince = ProcessInfo.processInfo.systemUptime
+            issue = nil
+            activity.ensureActive()
+            activity.update(.ready)
+            return
+        }
         guard capture?.startCapture() == true else {
             recordInput()
             audioFailed()
@@ -400,6 +412,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         cancelContact()
         recordInput()
         capture?.stopCapture()
+        relaySpeech?.stop(); relaySpeech = nil
+        relay?.stop(); relay = nil
         clearNotes()
         let failureIssue: ControlIssue? = switch end {
         case .phoneDisconnected: .disconnected
@@ -493,6 +507,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     }
 
     private func connect(_ model: ProbeModel, _ account: GlideAccount) async throws {
+        if ClaudeRelay.configured {
+            try await relayConnect(model)
+            return
+        }
         try Self.activateAudio()
         let config = RTCConfiguration()
         config.sdpSemantics = .unifiedPlan
@@ -731,6 +749,84 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private func valid(_ f: RemoteDisplayFrame) -> Bool {
         f.metadata.orientation == .portrait && f.image.width == Int(originalSize.width) &&
         f.image.height == Int(originalSize.height) && (0...1.5).contains(-f.metadata.receivedAt.timeIntervalSinceNow)
+    }
+
+    // Claude relay session: frames + transcript up, instructions down.
+    // Instructions are translated into the same computer.commands events
+    // the OpenAI session produced, so receive()/touch execution is untouched.
+    private func relayConnect(_ model: ProbeModel) async throws {
+        try Self.activateAudio()
+        let client = ClaudeRelayClient()
+        relay = client
+        try await client.start(screenWidth: Int(originalSize.width),
+                               screenHeight: Int(originalSize.height))
+        activity.setBackgrounded(leftApp)
+        activity.start()
+        diagnostics.connected()
+        connected = true
+        resume(model)
+        let speech = RelaySpeech()
+        relaySpeech = speech
+        speech.onTranscript = { [weak self] text in
+            guard let self, self.streaming else { return }
+            Task { await client.sendTranscript(text) }
+        }
+        speech.start()
+        var lastFrameAt = Date.distantPast
+        while !Task.isCancelled {
+            try await Task.sleep(for: .milliseconds(400))
+            guard active else { return }
+            if streaming, let frame = model.latestFrame,
+               frame.metadata.receivedAt > lastFrameAt {
+                lastFrameAt = frame.metadata.receivedAt
+                frameTime = Date()
+                frameGate.signal()
+                let image = UIImage(cgImage: frame.image)
+                if let jpeg = image.jpegData(compressionQuality: 0.6) {
+                    await client.sendFrame(jpeg: jpeg,
+                                           width: frame.image.width,
+                                           height: frame.image.height)
+                }
+            }
+            for instruction in await client.pollInstructions() {
+                let event = relayEvent(instruction)
+                let data = try JSONSerialization.data(withJSONObject: event)
+                try await receive(data, model,
+                                  arrival: ProcessInfo.processInfo.systemUptime)
+            }
+        }
+    }
+
+    // Relay instruction (kind + 0...1000 normalized coords, see
+    // voice-control-app ComputerUse.swift) -> computer.commands event
+    // in cursor space (720 x cursor.height), as upstream expects.
+    private func relayEvent(_ ins: [String: Any]) -> [String: Any] {
+        func px(_ v: Any?) -> Double { ((v as? Double) ?? 0) / 1000 * Double(cursor.width) }
+        func py(_ v: Any?) -> Double { ((v as? Double) ?? 0) / 1000 * Double(cursor.height) }
+        let command: [String: Any]
+        switch ins["kind"] as? String {
+        case "mouseClick":
+            command = ["type": "computer.click", "x": px(ins["x"]), "y": py(ins["y"])]
+        case "mouseDrag":
+            command = ["type": "computer.drag",
+                       "from": ["x": px(ins["x"]), "y": py(ins["y"])],
+                       "to": ["x": px(ins["toX"]), "y": py(ins["toY"])]]
+        case "mouseScroll":
+            command = ["type": "computer.scroll",
+                       "dy": ((ins["toY"] as? Double) ?? 0) - ((ins["y"] as? Double) ?? 0)]
+        case "keyboardText":
+            command = ["type": "computer.text", "text": ins["text"] as? String ?? ""]
+        case "keyboardKey":
+            command = ["type": "computer.press", "key": ins["key"] as? String ?? ""]
+        case "wait":
+            command = ["type": "computer.wait", "seconds": 1]
+        default:
+            command = ["type": "computer.inspect"]
+        }
+        return ["type": "computer.commands",
+                "updates": [["op": "ready",
+                             "command_id": UUID().uuidString,
+                             "command": command]]]
     }
 
     private func receive(_ bytes: Data, _ model: ProbeModel, arrival: Double) async throws {
