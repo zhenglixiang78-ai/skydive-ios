@@ -337,6 +337,8 @@ private struct SkydiveSettings: View {
     let diagnostics: GlideDiagnostics
     @Environment(\.dismiss) private var dismiss
     @AppStorage("skydive.shareConsent.v2") private var consent = false
+    @AppStorage("claude.relayURL") private var relayURL = ""
+    @AppStorage("claude.pairCode") private var relayPairCode = ""
     @AppStorage("launch.disabled") private var launchDisabled = false
     @AppStorage("launch.alarmRoutine") private var alarmRoutine = false
     @State private var checkingPhone = false
@@ -400,6 +402,16 @@ private struct SkydiveSettings: View {
                     } else if !launchDisabled {
                         Text("Clock, Spotify and Maps can open without Search. The optional alarm routine requires a trusted shortcut named Skydive Alarms.")
                     }
+                }
+                Section {
+                    TextField("Relay URL (https://…)", text: $relayURL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    SecureField("Pair code", text: $relayPairCode)
+                } header: {
+                    Text("Claude relay")
+                } footer: {
+                    Text("When both are filled, sessions connect to Muse through your relay instead of OpenAI. Screen frames and transcribed speech go to the relay; clear both fields to use ChatGPT again.")
                 }
                 ReplyPreferences()
                 Section {
