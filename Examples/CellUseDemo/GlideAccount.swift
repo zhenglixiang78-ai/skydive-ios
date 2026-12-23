@@ -55,7 +55,8 @@ struct SessionVault {
     }
     private(set) var code = ""
     private(set) var busy = false
-    var signedIn: Bool { session != nil }
+    // Claude relay mode needs no ChatGPT sign-in.
+    var signedIn: Bool { session != nil || ClaudeRelay.configured }
 
     private func post(_ path: String, _ values: [String:String], form: Bool = false) async throws -> [String:Any]? {
         var request = URLRequest(url: URL(string: issuer + path)!, timeoutInterval: 18)
